@@ -1,0 +1,250 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  PoC stack for Amazon S3 (Apache Iceberg) + AWS Glue Data Catalog
+  (Business Metadata) + AWS Context.
+  Deploy to a Region where AWS Context is GA.
+
+Parameters:
+  DatabaseName:
+    Type: String
+    Default: ctx_poc_db
+    AllowedPattern: '^[a-z0-9_]+$'
+    Description: AWS Glue Data Catalog database name for Iceberg PoC tables.
+
+  Prefix:
+    Type: String
+    Default: ctx-poc
+    AllowedPattern: '^[a-z0-9-]+$'
+    Description: Resource naming prefix.
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. Amazon S3 Bucket (General-purpose bucket for Apache Iceberg)
+  # ---------------------------------------------------------------------------
+  DataLakeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${Prefix}-iceberg-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ---------------------------------------------------------------------------
+  # 2. AWS Glue Data Catalog Database
+  # ---------------------------------------------------------------------------
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Ref DatabaseName
+        Description: NovaMart PoC database storing Apache Iceberg tables on Amazon S3.
+        LocationUri: !Sub 's3://${DataLakeBucket}/warehouse/'
+
+  # ---------------------------------------------------------------------------
+  # 3. Amazon Athena WorkGroup (Engine v3 for Iceberg DDL/DML seeding)
+  # ---------------------------------------------------------------------------
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub '${Prefix}-athena-v3'
+      Description: Athena engine v3 workgroup for creating and seeding Iceberg tables.
+      State: ENABLED
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: true
+        EngineVersion:
+          SelectedEngineVersion: Athena engine version 3
+        ResultConfiguration:
+          OutputLocation: !Sub 's3://${DataLakeBucket}/athena-results/'
+
+  # ---------------------------------------------------------------------------
+  # 4. IAM Role for AWS Context Ingestion (assumed by AWS Glue)
+  #    Ref: https://docs.aws.amazon.com/context/latest/userguide/glue-data-catalog-source.html
+  # ---------------------------------------------------------------------------
+  ContextIngestionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Prefix}-context-ingestion-role-${AWS::Region}'
+      Description: Ingestion role assumed by AWS Glue to send catalog metadata to AWS Context.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowGlueToAssumeRole
+            Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn:
+                  - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog/*'
+      Policies:
+        - PolicyName: SendGlueMetadataToAwsContext
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: IngestFromGlueDataCatalog
+                Effect: Allow
+                Action: context:IngestAgentContext
+                Resource: '*'
+                Condition:
+                  ArnLike:
+                    context:SourceArn:
+                      - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                      - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog/*'
+                      - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:connection/*'
+                  StringEquals:
+                    aws:ResourceAccount: '${aws:PrincipalAccount}'
+              - Sid: SendGlueMetadata
+                Effect: Allow
+                Action: glue:SendMetadata
+                Resource: !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+
+  # ---------------------------------------------------------------------------
+  # 5. IAM Role for AWS Context Data Access (assumed by AWS Context)
+  #    Ref: https://docs.aws.amazon.com/context/latest/userguide/glue-data-catalog-source.html
+  # ---------------------------------------------------------------------------
+  ContextDataAccessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Prefix}-context-data-access-role-${AWS::Region}'
+      Description: Data access role assumed by AWS Context to read Iceberg tables in S3.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAWSContextToAssumeRole
+            Effect: Allow
+            Principal:
+              Service: context.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:SetContext
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:aws:context:${AWS::Region}:${AWS::AccountId}:*'
+      Policies:
+        - PolicyName: ReadGlueAndS3IcebergData
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadGlueTable
+                Effect: Allow
+                Action:
+                  - glue:GetTable
+                  - glue:GetPartitions
+                Resource:
+                  - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${DatabaseName}'
+                  - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${DatabaseName}/*'
+              - Sid: ReadTableData
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetObject
+                Resource:
+                  - !GetAtt DataLakeBucket.Arn
+                  - !Sub '${DataLakeBucket.Arn}/*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Sid: GetLakeFormationDataAccess
+                Effect: Allow
+                Action: lakeformation:GetDataAccess
+                Resource: '*'
+
+  # ---------------------------------------------------------------------------
+  # 6. Lambda Function to create & seed Apache Iceberg tables via Athena
+  # ---------------------------------------------------------------------------
+  SeedIcebergFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${Prefix}-seed-iceberg'
+      Description: Creates Apache Iceberg tables on S3 and inserts PoC sample rows via Athena.
+      CodeUri: functions/seed_iceberg/
+      Handler: app.lambda_handler
+      Runtime: python3.12
+      Timeout: 300
+      MemorySize: 256
+      Environment:
+        Variables:
+          DATA_BUCKET: !Ref DataLakeBucket
+          GLUE_DATABASE: !Ref DatabaseName
+          ATHENA_WORKGROUP: !Ref AthenaWorkGroup
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: AthenaExecution
+              Effect: Allow
+              Action:
+                - athena:StartQueryExecution
+                - athena:GetQueryExecution
+                - athena:GetQueryResults
+              Resource: '*'
+            - Sid: GlueCatalogManagement
+              Effect: Allow
+              Action:
+                - glue:GetDatabase
+                - glue:GetTable
+                - glue:GetTables
+                - glue:CreateTable
+                - glue:UpdateTable
+                - glue:DeleteTable
+                - glue:GetPartitions
+              Resource:
+                - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${DatabaseName}'
+                - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${DatabaseName}/*'
+            - Sid: S3WarehouseAndResults
+              Effect: Allow
+              Action:
+                - s3:GetBucketLocation
+                - s3:ListBucket
+                - s3:GetObject
+                - s3:PutObject
+                - s3:DeleteObject
+              Resource:
+                - !GetAtt DataLakeBucket.Arn
+                - !Sub '${DataLakeBucket.Arn}/*'
+
+Outputs:
+  DataLakeBucketName:
+    Description: Amazon S3 bucket storing Apache Iceberg tables and guides
+    Value: !Ref DataLakeBucket
+
+  GlueDatabaseName:
+    Description: Glue Data Catalog database name
+    Value: !Ref DatabaseName
+
+  AthenaWorkGroupName:
+    Description: Athena workgroup name used for seeding Iceberg tables
+    Value: !Ref AthenaWorkGroup
+
+  ContextIngestionRoleArn:
+    Description: IAM Role ARN for AWS Context ingestionConfig.roleArn
+    Value: !GetAtt ContextIngestionRole.Arn
+
+  ContextDataAccessRoleArn:
+    Description: IAM Role ARN for AWS Context accessConfig.iamRole.roleArn
+    Value: !GetAtt ContextDataAccessRole.Arn
+
+  SeedIcebergFunctionName:
+    Description: Lambda function name to seed Iceberg tables
+    Value: !Ref SeedIcebergFunction
+
+  BusinessRulesS3Uri:
+    Description: S3 URI for the Glue Reference Link business rules document
+    Value: !Sub 's3://${DataLakeBucket}/guides/novamart-business-rules.md'
